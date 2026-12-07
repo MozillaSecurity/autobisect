@@ -67,7 +67,7 @@ wheels = [
 
 [[package]]
 name = "autobisect"
-version = "9.2.2"
+version = "9.2.3"
 source = { editable = "." }
 dependencies = [
     { name = "fuzzfetch" },

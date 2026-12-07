@@ -17,6 +17,7 @@ from autobisect.bisect import (
     StatusException,
     VerificationStatus,
     get_autoland_range,
+    get_autoland_revisions,
     get_merge_second_parent,
 )
 from autobisect.builds import BuildRange
@@ -76,16 +77,24 @@ def test_bisect_get_pushdate_builds_simple():
 
 
 def test_get_autoland_builds_uses_lineage(mocker):
+    """Check that builds are fetched in ancestry order, including both bounds.
+
+    :param mocker: Fixture for stubbing the Autoland path and build lookup.
+    """
     bisector = MockBisector(datetime.now(), datetime.now())
     mocker.patch("autobisect.bisect.get_autoland_range", return_value=["middle", "end"])
-    builds = [mocker.Mock(spec=Fetcher), mocker.Mock(spec=Fetcher)]
+    builds = [mocker.Mock(spec=Fetcher) for _ in range(3)]
     fetcher = mocker.patch("autobisect.bisect.Fetcher", side_effect=builds)
 
     result = bisector._get_autoland_builds("start", "end")
 
     assert result is not None
     assert result.builds == builds
-    assert [call.args[1] for call in fetcher.call_args_list] == ["middle", "end"]
+    assert [call.args[1] for call in fetcher.call_args_list] == [
+        "start",
+        "middle",
+        "end",
+    ]
 
 
 def test_get_autoland_range_first_parent(mocker):
@@ -116,6 +125,39 @@ def test_get_autoland_range_invalid_revs(mocker):
     )
 
     assert get_autoland_range("foo", "bar") is None
+
+
+@pytest.mark.parametrize(
+    "parents, autoland_bounds",
+    [
+        (("base", None), ("base", "end")),
+        ((None, "tip"), ("start", "tip")),
+        (("base", "tip"), ("base", "tip")),
+    ],
+)
+def test_get_autoland_revisions_falls_back_to_merge_parents(
+    mocker, parents, autoland_bounds
+):
+    """Check that the path can use a merge parent at either bound.
+
+    :param mocker: Fixture for stubbing revision lookups.
+    :param parents: Merge second parents returned for the central bounds.
+    :param autoland_bounds: Pair of revisions that forms an Autoland path.
+    """
+    mocker.patch("autobisect.bisect.get_merge_second_parent", side_effect=parents)
+    path = mocker.patch(
+        "autobisect.bisect.get_autoland_range",
+        side_effect=lambda start, end: (
+            ["middle", end] if (start, end) == autoland_bounds else None
+        ),
+    )
+
+    assert get_autoland_revisions("start", "end") == [
+        autoland_bounds[0],
+        "middle",
+        autoland_bounds[1],
+    ]
+    assert path.call_args_list[0].args == ("start", "end")
 
 
 def test_get_merge_second_parent(mocker):
@@ -156,6 +198,14 @@ def test_get_merge_second_parent_invalid_metadata(mocker, metadata):
 def test_bisect_autoland_verifies_bounds_first(
     mocker, find_fix, start_result, end_result, expected_success
 ):
+    """Check that Autobisect switches bounds only after verifying both builds.
+
+    :param mocker: Fixture for stubbing build lookup and evaluation.
+    :param find_fix: Whether to bisect a fix or a regression.
+    :param start_result: Evaluation result for the Autoland start build.
+    :param end_result: Evaluation result for the Autoland end build.
+    :param expected_success: Whether the results establish an Autoland range.
+    """
     bisector = MockBisector(datetime.now(), datetime.now())
     bisector.find_fix = find_fix
     central_start = mocker.Mock(spec=Fetcher)
@@ -166,37 +216,27 @@ def test_bisect_autoland_verifies_bounds_first(
     autoland_start = mocker.Mock(spec=Fetcher)
     autoland_end = mocker.Mock(spec=Fetcher)
     middle = mocker.Mock(spec=Fetcher)
-    events = []
-    mocker.patch(
-        "autobisect.bisect.get_merge_second_parent", side_effect=["base", "tip"]
+    mocker.patch.object(
+        bisector,
+        "_get_autoland_builds",
+        return_value=BuildRange([autoland_start, middle, autoland_end]),
     )
-    mocker.patch("autobisect.bisect.Fetcher", return_value=autoland_start)
-    builds = BuildRange([middle, autoland_end])
-
-    def get_builds(start, end):
-        events.append("range")
-        assert (start, end) == ("base", "tip")
-        return builds
-
-    mocker.patch.object(bisector, "_get_autoland_builds", side_effect=get_builds)
-    outcomes = [start_result, end_result]
 
     def test_build(build):
-        events.append(build)
-        return outcomes.pop(0)
+        assert (bisector.start, bisector.end) == (central_start, central_end)
+        return {autoland_start: start_result, autoland_end: end_result}[build]
 
-    mocker.patch.object(bisector, "test_build", side_effect=test_build)
+    replay = mocker.patch.object(bisector, "test_build", side_effect=test_build)
     run_range = mocker.patch.object(bisector, "_bisect_build_range")
 
     bisector._bisect_autoland(False)
 
-    assert events[0] is autoland_start
+    expected_builds = [autoland_start]
     if start_result == (
         EvaluatorResult.BUILD_CRASHED if find_fix else EvaluatorResult.BUILD_PASSED
     ):
-        assert events[1:] == ["range", autoland_end]
-    else:
-        assert events == [autoland_start]
+        expected_builds.append(autoland_end)
+    assert [call.args[0] for call in replay.call_args_list] == expected_builds
     if expected_success:
         assert (bisector.start, bisector.end) == (autoland_start, autoland_end)
         assert run_range.call_args.args[0].builds == [middle]
@@ -205,16 +245,93 @@ def test_bisect_autoland_verifies_bounds_first(
         run_range.assert_not_called()
 
 
-def test_unavailable_autoland_parent_preserves_central_bounds(mocker):
+def test_bisect_autoland_uses_interior_builds(mocker):
+    """Check that missing or unusable outer builds can be skipped on both sides.
+
+    :param mocker: Fixture for stubbing path lookup, build lookup, and evaluation.
+    """
+    bisector = MockBisector(datetime.now(), datetime.now())
+    bisector.find_fix = True
+    bisector.start.changeset = "start"
+    bisector.end.changeset = "end"
+    revisions = ["bad-start", "first", "middle", "last", "bad-end", "end"]
+    path = mocker.patch("autobisect.bisect.get_autoland_range", return_value=revisions)
+    merge_parent = mocker.patch("autobisect.bisect.get_merge_second_parent")
+    available = {rev: mocker.Mock(spec=Fetcher) for rev in revisions[:-1]}
+
+    def fetcher(branch, revision, *args, **kwargs):
+        assert branch == "autoland"
+        if revision not in available:
+            raise FetcherException("missing")
+        return available[revision]
+
+    mocker.patch("autobisect.bisect.Fetcher", side_effect=fetcher)
+    replay = mocker.patch.object(
+        bisector,
+        "test_build",
+        side_effect=[
+            EvaluatorResult.BUILD_FAILED,
+            EvaluatorResult.BUILD_CRASHED,
+            EvaluatorResult.BUILD_FAILED,
+            EvaluatorResult.BUILD_PASSED,
+        ],
+    )
+    run_range = mocker.patch.object(bisector, "_bisect_build_range")
+
+    bisector._bisect_autoland(False)
+
+    path.assert_called_once_with("start", "end")
+    merge_parent.assert_not_called()
+    assert (bisector.start, bisector.end) == (available["first"], available["last"])
+    assert [call.args[0] for call in replay.call_args_list] == [
+        available[rev] for rev in ("bad-start", "first", "bad-end", "last")
+    ]
+    assert run_range.call_args.args[0].builds == [available["middle"]]
+
+
+def test_missing_autoland_path_preserves_central_bounds(mocker):
+    """Check that the central bounds survive when all path lookups fail.
+
+    :param mocker: Fixture for stubbing revision lookups and tracking build calls.
+    """
+    bisector = MockBisector(datetime.now(), datetime.now())
+    central_start, central_end = bisector.start, bisector.end
+    central_start.changeset = "start"
+    central_end.changeset = "end"
+    path = mocker.patch("autobisect.bisect.get_autoland_range", return_value=None)
+    mocker.patch(
+        "autobisect.bisect.get_merge_second_parent", side_effect=["base", "tip"]
+    )
+    fetcher = mocker.patch("autobisect.bisect.Fetcher")
+    replay = mocker.patch.object(bisector, "test_build")
+    run_range = mocker.patch.object(bisector, "_bisect_build_range")
+
+    bisector._bisect_autoland(False)
+
+    assert path.call_args_list == [
+        mocker.call("start", "end"),
+        mocker.call("start", "tip"),
+        mocker.call("base", "end"),
+        mocker.call("base", "tip"),
+    ]
+    assert (bisector.start, bisector.end) == (central_start, central_end)
+    fetcher.assert_not_called()
+    replay.assert_not_called()
+    run_range.assert_not_called()
+
+
+def test_unavailable_autoland_builds_preserve_central_bounds(mocker):
+    """Check that the central bounds survive when the mapped path has no builds.
+
+    :param mocker: Fixture for stubbing a valid path and missing build artifacts.
+    """
     bisector = MockBisector(datetime.now(), datetime.now())
     central_start = mocker.Mock(spec=Fetcher)
     central_end = mocker.Mock(spec=Fetcher)
     central_start.changeset = "central-start"
     central_end.changeset = "central-end"
     bisector.start, bisector.end = central_start, central_end
-    mocker.patch(
-        "autobisect.bisect.get_merge_second_parent", side_effect=["base", "tip"]
-    )
+    mocker.patch("autobisect.bisect.get_autoland_range", return_value=["central-end"])
     mocker.patch("autobisect.bisect.Fetcher", side_effect=FetcherException("missing"))
     run_range = mocker.patch.object(bisector, "_bisect_build_range")
 

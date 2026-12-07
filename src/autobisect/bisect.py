@@ -4,6 +4,7 @@
 import logging
 from datetime import datetime, timedelta
 from enum import Enum
+from itertools import product
 from pathlib import Path
 from typing import Generator, List, Optional, TypeVar, Union
 
@@ -43,7 +44,7 @@ def get_autoland_range(start: str, end: str) -> Union[List[str], None]:
         data = requests.get(url, timeout=30)
         data.raise_for_status()
     except requests.exceptions.RequestException as exc:
-        LOG.error("Failed to retrieve autoland changeset %s", exc)
+        LOG.debug("Could not retrieve Autoland path %s - %s: %s", start, end, exc)
         return None
 
     try:
@@ -87,6 +88,35 @@ def get_merge_second_parent(changeset: str) -> Optional[str]:
 
     if isinstance(parents, list) and len(parents) == 2 and isinstance(parents[1], str):
         return parents[1]
+    return None
+
+
+def get_autoland_revisions(start: str, end: str) -> Optional[List[str]]:
+    """Find the inclusive Autoland path for two central revisions.
+
+    :param start: Starting mozilla-central changeset.
+    :param end: Ending mozilla-central changeset.
+    :return: Autoland changesets in ancestry order, or None if no path is found.
+    """
+    path = get_autoland_range(start, end)
+    if path is not None:
+        return [start, *path]
+
+    start_candidates = [start]
+    end_candidates = [end]
+    start_parent = get_merge_second_parent(start)
+    end_parent = get_merge_second_parent(end)
+    if start_parent is not None:
+        start_candidates.append(start_parent)
+    if end_parent is not None:
+        end_candidates.append(end_parent)
+
+    for base, tip in product(start_candidates, end_candidates):
+        if (base, tip) == (start, end):
+            continue
+        path = get_autoland_range(base, tip)
+        if path is not None:
+            return [base, *path]
     return None
 
 
@@ -261,13 +291,14 @@ class Bisector(object):
     def _get_autoland_builds(self, start: str, end: str) -> BuildRange[Fetcher]:
         """Find available builds on the Autoland first-parent path.
 
-        :param start: Verified Autoland start revision.
-        :param end: Autoland revision at the other central boundary.
+        :param start: Start revision of the central range.
+        :param end: End revision of the central range.
         :return: Available builds in ancestry order.
         """
         LOG.info("Enumerating autoland builds: %s - %s", start, end)
-        changesets = get_autoland_range(start, end)
+        changesets = get_autoland_revisions(start, end)
         if changesets is None:
+            LOG.info("Could not map both central bounds to an Autoland path")
             return BuildRange([])
 
         builds = []
@@ -291,47 +322,51 @@ class Bisector(object):
 
         :param random_choice: Select random builds instead of midpoints.
         """
-        start_parent = get_merge_second_parent(self.start.changeset)
-        end_parent = get_merge_second_parent(self.end.changeset)
-        if start_parent is None or end_parent is None:
+        expected_start = EvaluatorResult.BUILD_CRASHED
+        expected_end = EvaluatorResult.BUILD_PASSED
+        if not self.find_fix:
+            expected_start, expected_end = expected_end, expected_start
+        builds = self._get_autoland_builds(self.start.changeset, self.end.changeset)
+
+        # Leave at least one candidate for the end bound.
+        while len(builds) > 1:
+            start = builds.builds.pop(0)
+            result = self.test_build(start)
+            if result == EvaluatorResult.BUILD_FAILED:
+                continue
+            if result != expected_start:
+                LOG.warning(
+                    "Autoland build %s returned %s (expected %s)",
+                    start.changeset,
+                    result.name,
+                    expected_start.name,
+                )
+                return
+            break
+        else:
+            LOG.info("Could not find two usable Autoland builds")
             return
 
-        try:
-            autoland_start = Fetcher(
-                "autoland",
-                start_parent,
-                self.flags,
-                targets=[self.evaluator.target],
-                platform=self.platform,
-            )
-        except FetcherException:
-            return
-
-        expected_start = (
-            EvaluatorResult.BUILD_CRASHED
-            if self.find_fix
-            else EvaluatorResult.BUILD_PASSED
-        )
-        expected_end = (
-            EvaluatorResult.BUILD_PASSED
-            if self.find_fix
-            else EvaluatorResult.BUILD_CRASHED
-        )
-        if self.test_build(autoland_start) != expected_start:
-            return
-
-        builds = self._get_autoland_builds(start_parent, end_parent)
         while builds:
-            autoland_end = builds.builds.pop()
-            result = self.test_build(autoland_end)
+            end = builds.builds.pop()
+            result = self.test_build(end)
             if result == EvaluatorResult.BUILD_FAILED:
                 continue
             if result != expected_end:
+                LOG.warning(
+                    "Autoland build %s returned %s (expected %s)",
+                    end.changeset,
+                    result.name,
+                    expected_end.name,
+                )
                 return
-
-            self.start, self.end = autoland_start, autoland_end
-            self._bisect_build_range(builds, random_choice)
+            break
+        else:
+            LOG.info("Could not find a usable Autoland end build")
             return
+
+        self.start, self.end = start, end
+        self._bisect_build_range(builds, random_choice)
 
     def build_iterator(
         self,
